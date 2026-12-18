@@ -2,23 +2,22 @@
 """
 音声ファイル破損チェックツール
 
-フォルダ内の音声ファイルを ffmpeg で最後まで実際にデコードし、
-壊れているファイルを見つけます。
+フォルダ内の音声ファイルを ffmpeg で最後までデコードし、壊れているファイルを見つけます。
 
-使い方:
-  ・check_audio.exe（またはこの .py）に、チェックしたいフォルダをドラッグ&ドロップ
-    （複数フォルダを同時にドロップしてもOK）
-  ・ダブルクリックするとフォルダ選択ダイアログが開きます
+使い方（どれでもOK）:
+  ・黒い画面（このソフトの画面）に、チェックしたいフォルダを直接ドラッグ&ドロップして Enter
+    （終わったら続けて次のフォルダをドロップできます。何も入力せず Enter で終了）
+  ・check_audio.exe（またはこの .py）のアイコンにフォルダをドロップ（複数フォルダ可）
   ・コマンドラインから: python check_audio.py D:\\Music -j 2
 
 結果:
   ・画面にリアルタイムで進捗（今どのフォルダのどのファイルか）を表示
-  ・CSV を、このソフトと同じフォルダに作成（1件ごとに書き込むので、途中で止めても残ります）
+  ・エラーが出たファイルだけを CSV に記録（このソフトと同じフォルダに作成）
       フォルダ（検索フォルダからの相対パス） | ファイル名 | 判定 | 詳細
       ※ 直前の行と同じフォルダなら、フォルダ欄は空になります
+  ・エラーがなければ CSV は作りません
 
-判定:
-  OK   : 最後まで問題なくデコードできた
+判定（CSV に残るのは 警告 と NG のみ）:
   警告 : デコードはできたが軽微なエラーが出た（一部欠損の可能性）
   NG   : 読み込み失敗・0バイト・デコードエラー・フォルダが読めない
 
@@ -28,6 +27,7 @@ ffmpeg は、このソフトと同じフォルダにあればそれを、なけ�
 import argparse
 import csv
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -145,7 +145,7 @@ def folder_label(root, folder, multi):
     """検索フォルダより下のサブフォルダ名（検索フォルダ自体は含めない）"""
     rel = os.path.relpath(folder, root)
     rel = ROOT_LABEL if rel == "." else rel
-    if multi:  # 複数フォルダをドロップした場合は、どの検索フォルダか分かるよう先頭に付ける
+    if multi:  # 複数フォルダの場合は、どの検索フォルダか分かるよう先頭に付ける
         rel = root.name + (os.sep + rel if rel != ROOT_LABEL else "")
     return rel
 
@@ -175,61 +175,73 @@ def collect(roots):
 
 
 # ---------------------------------------------------------------- 入力
-def pick_folder():
-    try:
-        import tkinter as tk
-        from tkinter import filedialog
-        tk.Tk().withdraw()
-        return filedialog.askdirectory(title="チェックするフォルダを選択")
-    except Exception:
-        return input("チェックするフォルダのパスを入力: ").strip().strip('"')
+def parse_paths(line):
+    """黒い画面にドロップされた文字列からフォルダのパスを取り出す
+    （"..." や '...' 、PowerShell の & '...' 形式、複数同時ドロップに対応）"""
+    line = line.strip()
+    if line.startswith("& "):
+        line = line[2:].strip()
+    whole = line.strip("\"'")
+    if whole and os.path.isdir(whole):  # 引用符なしでスペースを含むパスもここで拾う
+        return [whole]
+    found = re.findall(r'"([^"]*)"|\'([^\']*)\'|(\S+)', line)
+    return [a or b or c for a, b, c in found]
 
 
-def pause_if_needed(enabled):
-    """exe のダブルクリック／ドロップ起動時、ウィンドウがすぐ閉じないようにする"""
-    if enabled:
-        try:
-            input("\nEnterキーで終了します...")
-        except EOFError:
-            pass
-
-
-# ---------------------------------------------------------------- メイン
-def main():
-    global FFMPEG
-    ap = argparse.ArgumentParser(description="音声ファイル破損チェック")
-    ap.add_argument("folders", nargs="*", help="チェックするフォルダ（複数可・ドロップ可）")
-    ap.add_argument("-j", "--jobs", type=int, default=4, help="同時処理数 (既定: 4)")
-    ap.add_argument("--no-pause", action="store_true", help="終了時に Enter 待ちをしない")
-    args = ap.parse_args()
-    pause = (getattr(sys, "frozen", False) or not args.folders) and not args.no_pause
-
-    ffmpeg = find_ffmpeg()
-    if ffmpeg is None:
-        print("エラー: ffmpeg が見つかりません。")
-        print("ffmpeg.exe をこのプログラムと同じフォルダに置くか、PATH を通してください。")
-        pause_if_needed(pause)
-        sys.exit(1)
-    FFMPEG = ffmpeg
-
-    paths = args.folders
-    if not paths:
-        picked = pick_folder()
-        paths = [picked] if picked else []
-
+def to_roots(paths):
     roots = []
     for p in paths:
         rp = Path(p)
         if rp.is_dir():
             roots.append(rp.resolve())
         else:
-            print(f"スキップ（フォルダではありません）: {p}")
-    if not roots:
-        print("チェックするフォルダがありません。")
-        pause_if_needed(pause)
-        sys.exit(1)
-    multi = len(roots) > 1
+            println(f"スキップ（フォルダではありません）: {p}")
+    return roots
 
+
+# ---------------------------------------------------------------- 記録（エラーのみ）
+class Report:
+    """エラー（警告・NG）が出たファイルだけを CSV に記録する。最初のエラーが出た時に作成。"""
+
+    def __init__(self):
+        self.f = None
+        self.w = None
+        self.path = None
+        self.prev = None
+
+    def _open_new(self, base, stamp):
+        """既存ファイルを上書きしないよう、同名があれば連番を付けて新規作成"""
+        n = 0
+        while True:
+            name = f"audio_check_{stamp}" + (f"_{n}" if n else "") + ".csv"
+            path = base / name
+            try:
+                self.f = path.open("x", newline="", encoding="utf-8-sig")
+                return path
+            except FileExistsError:
+                n += 1
+
+    def add(self, folder, fname, status, detail):
+        if self.f is None:
+            stamp = f"{datetime.now():%Y%m%d_%H%M%S}"
+            try:
+                self.path = self._open_new(app_dir(), stamp)
+            except OSError:
+                self.path = self._open_new(Path.cwd(), stamp)  # ソフトのフォルダに書き込めない場合
+            self.w = csv.writer(self.f)
+            self.w.writerow(["フォルダ", "ファイル名", "判定", "詳細"])
+        # 同じフォルダが続く間は、フォルダ欄を空にして記録
+        self.w.writerow([folder if folder != self.prev else "", fname, status, detail])
+        self.f.flush()
+        self.prev = folder
+
+    def close(self):
+        if self.f:
+            self.f.close()
+
+
+# ---------------------------------------------------------------- 検査の実行
+def run_check(roots, jobs):
     t0 = time.time()
     for r in roots:
         print(f"検索フォルダ: {r}")
@@ -237,69 +249,113 @@ def main():
     total = len(entries)
     println(f"{total} 件の音声ファイルを検査します。\n")
 
-    name = f"audio_check_{datetime.now():%Y%m%d_%H%M%S}.csv"
-    report = app_dir() / name
-    try:
-        out = report.open("w", newline="", encoding="utf-8-sig")
-    except OSError:
-        report = Path.cwd() / name  # ソフトのフォルダに書き込めない場合
-        out = report.open("w", newline="", encoding="utf-8-sig")
-
+    report = Report()
     counts = {"OK": 0, "警告": 0, "NG": 0}
-    ng_list = []
+    problems = []
     interrupted = False
 
-    with out:
-        w = csv.writer(out)
-        w.writerow(["フォルダ", "ファイル名", "判定", "詳細"])
-        out.flush()
+    ex = ThreadPoolExecutor(max_workers=max(1, jobs))
+    futures = [ex.submit(check_file, e[3]) for e in entries]
+    shown_folder = None
+    try:
+        for i, (_, folder, fname, _path) in enumerate(entries, 1):
+            if folder != shown_folder:
+                println(f"▶ {folder}")
+                shown_folder = folder
+            status_line(f"  [{i}/{total}  {i * 100 // total}%] {fname}")
+            status, detail = futures[i - 1].result()
+            counts[status] += 1
+            if status != "OK":
+                println(f"  [{status}] {folder}{os.sep}{fname}\n         {detail}")
+                problems.append((status, f"{folder}{os.sep}{fname}"))
+                report.add(folder, fname, status, detail)
 
-        ex = ThreadPoolExecutor(max_workers=max(1, args.jobs))
-        futures = [ex.submit(check_file, e[3]) for e in entries]
-        prev_folder = None
-        try:
-            for i, (_, folder, fname, _path) in enumerate(entries, 1):
-                if folder != prev_folder:
-                    println(f"▶ {folder}")
-                status_line(f"  [{i}/{total}  {i * 100 // total}%] {fname}")
-                status, detail = futures[i - 1].result()
-                counts[status] += 1
-                if status != "OK":
-                    println(f"  [{status}] {folder}{os.sep}{fname}\n         {detail}")
-                    if status == "NG":
-                        ng_list.append(f"{folder}{os.sep}{fname}")
-                # 同じフォルダが続く間は、フォルダ欄を空にして記録
-                w.writerow([folder if folder != prev_folder else "", fname, status, detail])
-                out.flush()
-                prev_folder = folder
-
-            # 読み取れなかったフォルダも NG として記録
-            for folder, msg in walk_errors:
-                counts["NG"] += 1
-                ng_list.append(f"{folder}{os.sep}(フォルダを読み取れません)")
-                println(f"  [NG] {folder}  フォルダを読み取れません: {msg}")
-                w.writerow([folder, "(フォルダを読み取れません)", "NG", msg])
-            out.flush()
-        except KeyboardInterrupt:
-            interrupted = True
-            ex.shutdown(wait=False, cancel_futures=True)
-        else:
-            ex.shutdown()
+        # 読み取れなかったフォルダも NG として記録
+        for folder, msg in walk_errors:
+            counts["NG"] += 1
+            problems.append(("NG", f"{folder}{os.sep}(フォルダを読み取れません)"))
+            println(f"  [NG] {folder}  フォルダを読み取れません: {msg}")
+            report.add(folder, "(フォルダを読み取れません)", "NG", msg)
+    except KeyboardInterrupt:
+        interrupted = True
+        ex.shutdown(wait=False, cancel_futures=True)
+    else:
+        ex.shutdown()
+    report.close()
 
     println()
     print("===== " + ("中断しました（ここまでの結果）" if interrupted else "結果") + " =====")
     print(f"OK   : {counts['OK']}")
     print(f"警告 : {counts['警告']}")
     print(f"NG   : {counts['NG']}")
-    if ng_list:
-        print("\nNG のファイル:")
-        for line in ng_list[:30]:
-            print(f"  {line}")
-        if len(ng_list) > 30:
-            print(f"  ...ほか {len(ng_list) - 30} 件（CSV を確認してください）")
-    print(f"\n所要時間: {int(time.time() - t0)} 秒")
-    print(f"レポート: {report}")
-    pause_if_needed(pause)
+    if problems:
+        print("\nエラーが出たファイル:")
+        for status, line in problems[:30]:
+            print(f"  [{status}] {line}")
+        if len(problems) > 30:
+            print(f"  ...ほか {len(problems) - 30} 件（CSV を確認してください）")
+        print(f"\nレポート（エラーのみ記録）: {report.path}")
+    elif not interrupted:
+        print("\nエラーは見つかりませんでした。（CSV は作成していません）")
+    print(f"所要時間: {int(time.time() - t0)} 秒")
+
+
+# ---------------------------------------------------------------- メイン
+def pause_if_needed(enabled):
+    """exe のアイコンへのドロップ起動時、ウィンドウがすぐ閉じないようにする"""
+    if enabled:
+        try:
+            input("\nEnterキーで終了します...")
+        except EOFError:
+            pass
+
+
+def main():
+    global FFMPEG
+    ap = argparse.ArgumentParser(description="音声ファイル破損チェック")
+    ap.add_argument("folders", nargs="*", help="チェックするフォルダ（複数可）")
+    ap.add_argument("-j", "--jobs", type=int, default=4, help="同時処理数 (既定: 4)")
+    ap.add_argument("--no-pause", action="store_true", help="終了時に Enter 待ちをしない")
+    args = ap.parse_args()
+
+    ffmpeg = find_ffmpeg()
+    if ffmpeg is None:
+        print("エラー: ffmpeg が見つかりません。")
+        print("ffmpeg.exe をこのプログラムと同じフォルダに置くか、PATH を通してください。")
+        pause_if_needed(not args.no_pause)
+        sys.exit(1)
+    FFMPEG = ffmpeg
+
+    # アイコン／引数でフォルダを渡された場合：1回検査して終了
+    if args.folders:
+        roots = to_roots(args.folders)
+        if not roots:
+            print("チェックするフォルダがありません。")
+            pause_if_needed(getattr(sys, "frozen", False) and not args.no_pause)
+            sys.exit(1)
+        run_check(roots, args.jobs)
+        pause_if_needed(getattr(sys, "frozen", False) and not args.no_pause)
+        return
+
+    # 黒い画面にフォルダをドロップする方式：繰り返し検査できる
+    print("=" * 60)
+    print(" 音声ファイル破損チェック")
+    print("=" * 60)
+    while True:
+        print("\nチェックしたいフォルダをこの画面にドラッグ&ドロップして、")
+        print("Enterキーを押してください。（何も入力せず Enter で終了）")
+        try:
+            line = input("> ")
+        except (EOFError, KeyboardInterrupt):
+            break
+        if not line.strip():
+            break
+        roots = to_roots(parse_paths(line))
+        if not roots:
+            print("フォルダが見つかりませんでした。もう一度ドロップしてください。")
+            continue
+        print()
+        run_check(roots, args.jobs)
 
 
 if __name__ == "__main__":
