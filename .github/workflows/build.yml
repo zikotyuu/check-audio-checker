@@ -22,8 +22,10 @@ jobs:
       - name: Install PyInstaller
         run: pip install pyinstaller
 
-      - name: Build exe
-        run: pyinstaller --onefile --name check_audio check_audio.py
+      # onefile ではなく onedir でビルド（起動時の自己展開がなく、ウイルス対策ソフトに誤検知されにくい）
+      # UPX 圧縮も使わない。tkinter は不要なので除外
+      - name: Build exe (onedir)
+        run: pyinstaller --onedir --noupx --clean --exclude-module tkinter --name check_audio check_audio.py
 
       - name: Download ffmpeg
         shell: pwsh
@@ -31,11 +33,11 @@ jobs:
           Invoke-WebRequest -Uri "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip" -OutFile ffmpeg.zip
           Expand-Archive ffmpeg.zip -DestinationPath ffmpeg_tmp
           $exe = Get-ChildItem -Path ffmpeg_tmp -Recurse -Filter ffmpeg.exe | Select-Object -First 1
-          Copy-Item $exe.FullName dist/ffmpeg.exe
+          Copy-Item $exe.FullName dist/check_audio/ffmpeg.exe
 
       - name: Package
         shell: pwsh
-        run: Compress-Archive -Path dist/check_audio.exe, dist/ffmpeg.exe -DestinationPath check_audio_win.zip
+        run: Compress-Archive -Path dist/check_audio -DestinationPath check_audio_win.zip
 
       - uses: actions/upload-artifact@v4
         with:
