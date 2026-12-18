@@ -9,13 +9,15 @@
     （終わったら続けて次のフォルダをドロップできます。何も入力せず Enter で終了）
   ・check_audio.exe（またはこの .py）のアイコンにフォルダをドロップ（複数フォルダ可）
   ・コマンドラインから: python check_audio.py D:\\Music -j 2
+  ・過去に作った CSV（見にくい形式）をドロップすると、新しい3列の形式に変換します
 
 結果:
   ・画面にリアルタイムで進捗（今どのフォルダのどのファイルか）を表示
   ・エラーが出たファイルだけを CSV に記録（このソフトと同じフォルダに作成）
-      フォルダ（検索フォルダからの相対パス） | ファイル名 | 判定 | 詳細
+      フォルダ（検索フォルダからの相対パス） | ファイル名 | 判定（警告 または NG）
       ※ 直前の行と同じフォルダなら、フォルダ欄は空になります
   ・エラーがなければ CSV は作りません
+  ・エラーメッセージの詳細は画面にだけ表示し、CSV には書きません
 
 判定（CSV に残るのは 警告 と NG のみ）:
   警告 : デコードはできたが軽微なエラーが出た（一部欠損の可能性）
@@ -27,6 +29,7 @@ ffmpeg は、このソフトと同じフォルダにあればそれを、なけ�
 import argparse
 import csv
 import os
+import posixpath
 import re
 import shutil
 import subprocess
@@ -229,15 +232,103 @@ class Report:
             except OSError:
                 self.path = self._open_new(Path.cwd(), stamp)  # ソフトのフォルダに書き込めない場合
             self.w = csv.writer(self.f)
-            self.w.writerow(["フォルダ", "ファイル名", "判定", "詳細"])
-        # 同じフォルダが続く間は、フォルダ欄を空にして記録
-        self.w.writerow([folder if folder != self.prev else "", fname, status, detail])
+            self.w.writerow(["フォルダ", "ファイル名", "判定"])
+        # 同じフォルダが続く間は、フォルダ欄を空にして記録（詳細は CSV に書かない）
+        self.w.writerow([folder if folder != self.prev else "", fname, status])
         self.f.flush()
         self.prev = folder
 
     def close(self):
         if self.f:
             self.f.close()
+
+
+# ---------------------------------------------------------------- 過去の CSV を新形式に変換
+def _read_csv_rows(path):
+    raw = path.read_bytes()
+    for enc in ("utf-8-sig", "cp932"):
+        try:
+            text = raw.decode(enc)
+            break
+        except UnicodeDecodeError:
+            continue
+    else:
+        text = raw.decode("utf-8", errors="replace")
+    return list(csv.reader(text.splitlines()))
+
+
+def _unique_path(base):
+    n = 0
+    while True:
+        p = base.with_name(base.stem + (f"_{n}" if n else "") + base.suffix)
+        if not p.exists():
+            return p
+        n += 1
+
+
+def convert_csv(src):
+    """過去に作った CSV（4列・3列・旧形式）を、フォルダ｜ファイル名｜判定 の形式に変換する"""
+    try:
+        rows = _read_csv_rows(src)
+    except OSError as e:
+        println(f"読み込めません: {src}  ({e})")
+        return False
+    if not rows:
+        println(f"空のファイルです: {src}")
+        return False
+
+    head = [c.strip() for c in rows[0]]
+    body = rows[1:]
+    if "判定" not in head:
+        println(f"形式が分からないため変換できません（見出しに「判定」がありません）: {src.name}")
+        return False
+    ji = head.index("判定")
+    items = []  # (フォルダ, ファイル名, 判定)
+
+    if "フォルダ" in head and "ファイル名" in head:
+        # 新旧どちらの「フォルダ｜ファイル名｜判定｜…」形式。空のフォルダ欄は直前のフォルダとみなす
+        fi, ni = head.index("フォルダ"), head.index("ファイル名")
+        cur = ""
+        for r in body:
+            if len(r) <= max(fi, ni, ji):
+                continue
+            if r[fi].strip():
+                cur = r[fi].strip()
+            items.append((cur, r[ni].strip(), r[ji].strip()))
+    elif "ファイル" in head:
+        # 最初の版：「判定｜ファイル（フルパス）｜詳細」形式
+        pi = head.index("ファイル")
+        full = []
+        for r in body:
+            if len(r) <= max(pi, ji):
+                continue
+            d, _, n = r[pi].strip().replace("\\", "/").rpartition("/")
+            full.append((d, n, r[ji].strip()))
+        try:
+            common = posixpath.commonpath([d for d, _, _ in full if d]) if full else ""
+        except ValueError:
+            common = ""
+        for d, n, st in full:
+            rel = posixpath.relpath(d, common) if (d and common) else (d or ".")
+            rel = ROOT_LABEL if rel == "." else rel.replace("/", os.sep)
+            items.append((rel, n, st))
+        items.sort(key=lambda x: (x[0].lower(), x[1].lower()))
+    else:
+        println(f"形式が分からないため変換できません: {src.name}")
+        return False
+
+    items = [it for it in items if it[2] in ("警告", "NG")]
+    dest = _unique_path(src.with_name(src.stem + "_変換後.csv"))
+    prev = None
+    with dest.open("w", newline="", encoding="utf-8-sig") as f:
+        w = csv.writer(f)
+        w.writerow(["フォルダ", "ファイル名", "判定"])
+        for folder, fname, st in items:
+            w.writerow([folder if folder != prev else "", fname, st])
+            prev = folder
+    print(f"変換しました: {src.name} → {dest.name}（エラー {len(items)} 件）")
+    print(f"  保存先: {dest}")
+    return True
 
 
 # ---------------------------------------------------------------- 検査の実行
@@ -310,6 +401,20 @@ def pause_if_needed(enabled):
             pass
 
 
+def process_inputs(paths, jobs):
+    """フォルダは検査、CSV ファイルは新形式に変換。何か処理したら True"""
+    csvs = [p for p in paths if Path(p).is_file() and p.lower().endswith(".csv")]
+    others = [p for p in paths if p not in csvs]
+    done = False
+    for c in csvs:
+        done = convert_csv(Path(c)) or done
+    roots = to_roots(others) if others else []
+    if roots:
+        run_check(roots, jobs)
+        done = True
+    return done
+
+
 def main():
     global FFMPEG
     ap = argparse.ArgumentParser(description="音声ファイル破損チェック")
@@ -328,13 +433,12 @@ def main():
 
     # アイコン／引数でフォルダを渡された場合：1回検査して終了
     if args.folders:
-        roots = to_roots(args.folders)
-        if not roots:
+        ok = process_inputs(args.folders, args.jobs)
+        if not ok:
             print("チェックするフォルダがありません。")
-            pause_if_needed(getattr(sys, "frozen", False) and not args.no_pause)
-            sys.exit(1)
-        run_check(roots, args.jobs)
         pause_if_needed(getattr(sys, "frozen", False) and not args.no_pause)
+        if not ok:
+            sys.exit(1)
         return
 
     # 黒い画面にフォルダをドロップする方式：繰り返し検査できる
@@ -344,18 +448,16 @@ def main():
     while True:
         print("\nチェックしたいフォルダをこの画面にドラッグ&ドロップして、")
         print("Enterキーを押してください。（何も入力せず Enter で終了）")
+        print("※ 過去に作った CSV をドロップすると、新しい形式に変換します")
         try:
             line = input("> ")
         except (EOFError, KeyboardInterrupt):
             break
         if not line.strip():
             break
-        roots = to_roots(parse_paths(line))
-        if not roots:
-            print("フォルダが見つかりませんでした。もう一度ドロップしてください。")
-            continue
         print()
-        run_check(roots, args.jobs)
+        if not process_inputs(parse_paths(line), args.jobs):
+            print("フォルダが見つかりませんでした。もう一度ドロップしてください。")
 
 
 if __name__ == "__main__":
